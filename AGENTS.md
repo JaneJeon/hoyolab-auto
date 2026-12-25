@@ -28,6 +28,14 @@ Redemption is the only feature using the second class, so it can be dead while e
 
 Full API reference, including the probe endpoints and their retcodes, is in the shared Craft memory: `Systems/HoYoverse account cookies`.
 
+## Code redemption retries
+
+A public code is retried until every account that can redeem is done with it. Done means redeemed, or refused with a retcode in `FINAL_REDEMPTION_RETCODES` (`crons/code-redeem/utils.js`). Anything else, including an unknown retcode or a failed HTTP request, leaves the code pending. While no account can redeem (for example, a cookie without the redemption fields turns `redeemCode` off), the code stays queued and nothing is requested. Before this change, every code was marked seen after one attempt, so a code that got a temporary refusal during an outage was never tried again.
+
+A pending code waits 15 minutes, doubling to a six-hour cap, and is retried at once, with the backoff restarted, when the redemption cookie fields change. Per-account state is in the cache on the volume under `<game>-code:<region>:<uid>`, holding only codes the source still lists. It stores a 16-character fingerprint of the cookie, never the value. A Receipt is sent when a code fails in a new way: its first failure, a retcode different from its last attempt, a new cookie, or a final refusal. A repeat of the last failure is logged at info as `still not redeemed (retcode N, attempt M)`. A run that starts while the previous one is still going is skipped.
+
+If one retcode keeps appearing in those log lines while the Kuma redemption monitor is green, that retcode is probably final and belongs in the set. Do not classify by the vendor's message text. The Mimo and Hilichurl redemption paths do not use this rule.
+
 ## The health cron
 
 `crons/health/index.js` runs every 30 minutes and once at startup. It probes each credential class **separately** against HoYoverse's own passport API, then reports to **three separate Uptime Kuma push monitors**, one per independently-failing concern:
