@@ -13,6 +13,7 @@ const Platform = require("./platforms/template.js");
 const Date = require("./object/date.js");
 const Error = require("./object/error.js");
 const RegionalTaskManager = require("./object/regional-task-manager.js");
+const { describeStartupFailure } = require("./object/startup-failure.js");
 
 const config = require("./config.js");
 
@@ -140,4 +141,20 @@ const config = require("./config.js");
 	// Scheduled work must not run while account login and platform setup are
 	// still in progress, or before rejected jobs have a process-level handler.
 	initCrons();
-})();
+})().catch((e) => {
+	// Startup failed before the handlers above were installed. Without this,
+	// Node's crash report printed the whole error, and a failed login request
+	// carries its Cookie header. Log a safe description instead, then exit
+	// non-zero after the logger has had a moment, so the container restarts
+	// as it did before.
+	const line = describeStartupFailure(e);
+	if (globalThis.app?.Logger) {
+		app.Logger.error("Client", line);
+	}
+	else {
+		console.error(line);
+	}
+
+	process.exitCode = 1;
+	setTimeout(() => process.exit(1), 1000).unref();
+});
