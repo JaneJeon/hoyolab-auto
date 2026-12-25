@@ -1,4 +1,35 @@
+const crypto = require("node:crypto");
 const { setTimeout } = require("node:timers/promises");
+const { redactUrl } = require("../../object/redact.js");
+
+/**
+ * Retcodes after which a code can never redeem for this account, so the code is
+ * done and is never tried again. Every other outcome, including an unknown
+ * retcode or a failed HTTP request, leaves the code pending for a later run.
+ *
+ * One owner for that decision: the retry rule and the message wording both read
+ * this set, so they cannot drift apart. The meanings come from upstream
+ * (641b7a3, 88e731e) and have not been observed against this deployment yet:
+ * -2001 expired, -2003 invalid, -2006 usage limit reached, -2017 already used.
+ *
+ * The bet is asymmetric on purpose. Retrying a code that was really final costs
+ * a few requests a day until the code source stops listing it. Dropping a code
+ * that only failed for a moment loses the reward for good, which is what
+ * happened to every code that failed during the August 2026 outage.
+ */
+const FINAL_REDEMPTION_RETCODES = new Set([-2001, -2003, -2006, -2017]);
+
+// A pending code waits before its next attempt: 15 minutes, doubling, capped at
+// six hours. The grace absorbs cron jitter and a slow code fetch, so a 15-minute
+// schedule really does retry on the next run instead of the one after.
+const RETRY_BASE_MS = 15 * 60 * 1000;
+const RETRY_CAP_MS = 6 * 60 * 60 * 1000;
+const RETRY_GRACE_MS = 5 * 60 * 1000;
+const REQUEST_INTERVAL_MS = 6000;
+
+const REDEMPTION_COOKIE_KEYS = ["cookie_token_v2", "account_mid_v2", "account_id_v2", "cookie_token", "account_id"];
+
+const retryDelay = (attempts) => Math.min(RETRY_BASE_MS * (2 ** Math.max(0, attempts - 1)), RETRY_CAP_MS);
 
 const GAME_CONFIG = [
 	{
@@ -131,7 +162,129 @@ const fetchCodes = async () => {
 	}, {});
 };
 
-const checkAndRedeem = async (codes) => {
+/**
+ * Per-account redemption state, kept in the volume-backed cache so it survives
+ * the restarts that a cookie rotation causes.
+ *
+ *   done:    codes that will never need another attempt for this account
+ *   pending: CODE -> { retcode, attempts, lastAttemptAt, credential }
+ *
+ * credential is a 16-hex-character fingerprint of the redemption cookie fields,
+ * never the value. It only answers "has the cookie changed since the last
+ * attempt", because a rotated cookie should be tried at once, not after the
+ * backoff. Malformed state reads as empty, which errs towards one extra attempt.
+ *
+ * Only codes the source still lists are kept, so the state cannot grow without
+ * bound: a code that stops being listed can no longer be redeemed anyway.
+ */
+const accountStateKey = (game, account) => `${game.cacheKey}:${account.region}:${account.uid}`;
+
+const loadAccountState = async (key) => {
+	const stored = await app.Cache.get(key);
+	const done = Array.isArray(stored?.done) ? stored.done.map(toUpperCase) : [];
+	const pending = (stored?.pending && typeof stored.pending === "object" && !Array.isArray(stored.pending))
+		? { ...stored.pending }
+		: {};
+
+	return { done: new Set(done), pending };
+};
+
+// A pending entry is trusted only if every field has the type the retry rule
+// does arithmetic on. Anything else, including a timestamp in the future, reads
+// as "no previous attempt", so the code is tried now rather than never.
+const readPendingEntry = (entry, now) => {
+	if (!entry || typeof entry !== "object") {
+		return null;
+	}
+
+	const { attempts, lastAttemptAt, credential, retcode } = entry;
+	const valid = Number.isInteger(attempts) && attempts > 0
+		&& Number.isFinite(lastAttemptAt) && lastAttemptAt <= now + RETRY_GRACE_MS
+		&& typeof credential === "string"
+		&& (retcode === null || Number.isInteger(retcode));
+
+	return valid ? { attempts, lastAttemptAt, credential, retcode } : null;
+};
+
+const saveAccountState = async (key, state) => {
+	await app.Cache.set({
+		key,
+		value: {
+			done: [...state.done],
+			pending: state.pending
+		}
+	});
+};
+
+const credentialFingerprint = (account) => {
+	const fields = app.HoyoLab.parseCookie(String(account.cookie ?? ""), {
+		whitelist: REDEMPTION_COOKIE_KEYS
+	});
+
+	return crypto.createHash("sha256").update(String(fields)).digest("hex")
+		.slice(0, 16);
+};
+
+const isFinalOutcome = (result) => result.success === true || FINAL_REDEMPTION_RETCODES.has(result.retcode);
+
+// Named fields only. A request error's message can carry the request URL, and
+// the project's Error appends its args, which here hold the response body.
+const describeRequestError = (e) => {
+	const parts = [e?.name ?? "Error"];
+	const statusCode = e?.args?.statusCode ?? e?.response?.statusCode;
+	if (Number.isInteger(statusCode)) {
+		parts.push(`status ${statusCode}`);
+	}
+	if (typeof e?.code === "string") {
+		parts.push(`code ${e.code}`);
+	}
+
+	return redactUrl(parts.join(", "));
+};
+
+/**
+ * A failed HTTP request makes the per-game redeemCodes throw. Before, that throw
+ * escaped the whole run, so codes for every later game were skipped too. Now it
+ * becomes an ordinary non-final outcome with no retcode, and the code is retried.
+ * Logged at error level, as the escaped throw was.
+ */
+const attemptRedemption = async (redeemCodes, account, code) => {
+	try {
+		return await redeemCodes(account, code);
+	}
+	catch (e) {
+		app.Logger.error("CodeRedeem", `Redemption request for ${formatCodeValue(code)} failed (${describeRequestError(e)}), so it stays pending and will be retried`);
+		return {
+			success: false,
+			retcode: null,
+			reason: "Redemption request failed"
+		};
+	}
+};
+
+// The cron library does not wait for a run to finish before starting the next.
+// Two overlapping runs would read the same state, both redeem, and the later
+// save would overwrite the earlier one.
+let redemptionRunning = false;
+
+const checkAndRedeem = async (codes, options = {}) => {
+	if (redemptionRunning) {
+		app.Logger.info("CodeRedeem", "The previous redemption run is still going, so this run is skipped");
+		return;
+	}
+
+	redemptionRunning = true;
+	try {
+		return await redeemListedCodes(codes, options);
+	}
+	finally {
+		redemptionRunning = false;
+	}
+};
+
+const redeemListedCodes = async (codes, options) => {
+	const now = options.now ?? Date.now();
+	const requestIntervalMs = options.requestIntervalMs ?? REQUEST_INTERVAL_MS;
 	const newCodes = await checkCachedCodes(codes);
 
 	if (Object.values(newCodes).every((i) => i.length === 0)) {
@@ -181,33 +334,100 @@ const checkAndRedeem = async (codes) => {
 		}
 
 		const { redeemCodes } = require(game.modulePath);
+		const listed = new Set(pendingCodes.map(formatCodeValue).filter(Boolean));
+		const doneByAccount = [];
 
 		for (const account of accounts) {
 			if (account.redeemCode === false) {
 				continue;
 			}
 
+			const stateKey = accountStateKey(game, account);
+			const state = await loadAccountState(stateKey);
+			const credential = credentialFingerprint(account);
+			state.done = new Set([...state.done].filter(c => listed.has(c)));
+			for (const stored of Object.keys(state.pending)) {
+				if (!listed.has(stored)) {
+					delete state.pending[stored];
+				}
+			}
+			doneByAccount.push(state.done);
+
 			for (const code of pendingCodes) {
-				const result = await redeemCodes(account, code);
+				const normalized = formatCodeValue(code);
+				if (!normalized || state.done.has(normalized)) {
+					continue;
+				}
+
+				const previous = readPendingEntry(state.pending[normalized], now);
+				const sameCredential = previous !== null && previous.credential === credential;
+				const waiting = sameCredential
+					&& now < previous.lastAttemptAt + retryDelay(previous.attempts) - RETRY_GRACE_MS;
+				if (waiting) {
+					continue;
+				}
+
+				const result = await attemptRedemption(redeemCodes, account, code);
+				const retcode = result.retcode ?? null;
+				const final = isFinalOutcome(result);
+
+				if (final) {
+					state.done.add(normalized);
+					delete state.pending[normalized];
+				}
+				else {
+					// A new cookie starts the backoff again from 15 minutes.
+					state.pending[normalized] = {
+						retcode,
+						attempts: (sameCredential ? previous.attempts : 0) + 1,
+						lastAttemptAt: now,
+						credential
+					};
+				}
+
+				await saveAccountState(stateKey, state);
+
 				if (result.success) {
 					success.push({ account, code });
 				}
 				else {
-					failed.push({
-						account,
-						code,
-						// Carried so a caller can classify a failure without another
-						// deploy. reason is a localised vendor string, for humans only.
-						retcode: result.retcode,
-						reason: result.reason
-					});
+					// A Receipt when a code fails in a new way: first failure, a
+					// different retcode from the last attempt, a new cookie, or a final
+					// outcome. A repeat of the last failure is logged with its retcode
+					// and nothing more, so a retry loop cannot flood the Telegram log
+					// the way routine messages buried the August failures.
+					const repeat = !final
+						&& sameCredential
+						&& previous.retcode === retcode;
+
+					if (repeat) {
+						app.Logger.info(`CodeRedeem:${game.key}:${account.uid}`, `${normalized} still not redeemed (retcode ${retcode}, attempt ${state.pending[normalized].attempts}), will retry`);
+					}
+					else {
+						failed.push({
+							account,
+							code,
+							// Carried so a caller can classify a failure without another
+							// deploy. reason is a localised vendor string, for humans only.
+							retcode: result.retcode,
+							reason: result.reason,
+							willRetry: !final
+						});
+					}
 				}
 
-				await setTimeout(6000);
+				await setTimeout(requestIntervalMs);
 			}
 		}
 
-		await appendCodesToCache(game, pendingCodes);
+		// A code leaves the queue only once every eligible account is done with it.
+		// With no eligible account the code stays queued, as upstream does, so a
+		// cookie that lost its redemption fields does not lose the codes listed
+		// meanwhile. Nothing is requested for it until an account can redeem.
+		if (doneByAccount.length > 0) {
+			const completed = pendingCodes.filter(code => doneByAccount.every(done => done.has(formatCodeValue(code))));
+			await appendCodesToCache(game, completed);
+		}
 	}
 
 	return {
@@ -244,6 +464,9 @@ const buildMessage = (status, data) => {
 			messageTitle = classifyRedeemFailure(data.retcode) === "known-code"
 				? `Code Not Redeemed (${data.reason})`
 				: `Unexpected Code Redemption Failure (${data.reason})`;
+			if (data.willRetry) {
+				detailLines.push("The bot will retry this code on its own while the code is still listed.");
+			}
 			includeManualLink = Boolean(redeemLink);
 			break;
 		case "manual":
@@ -319,7 +542,9 @@ const buildMessage = (status, data) => {
 	};
 };
 
-const classifyRedeemFailure = retcode => [-2001, -2003].includes(retcode)
+// "known-code" means the request reached the code check and the code itself was
+// refused, so authentication worked. Same set as the retry rule, by design.
+const classifyRedeemFailure = retcode => FINAL_REDEMPTION_RETCODES.has(retcode)
 	? "known-code"
 	: "unexpected";
 
@@ -361,5 +586,7 @@ module.exports = {
 	fetchCodes,
 	checkAndRedeem,
 	buildMessage,
-	classifyRedeemFailure
+	classifyRedeemFailure,
+	FINAL_REDEMPTION_RETCODES,
+	retryDelay
 };
