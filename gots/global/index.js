@@ -31,6 +31,19 @@ const definition = {
 							return err;
 						}
 
+						// Redact the error itself first, so this hook's own lines and
+						// everything after it see only redacted text. The error goes on
+						// to whoever awaited the request, and from there it can reach any
+						// log line, up to the process-level handlers. got puts the full
+						// request URL in a ParseError's message (a 2xx reply that is not
+						// JSON), and a Telegram URL holds the bot token.
+						if (typeof err.message === "string") {
+							err.message = redactUrl(err.message);
+						}
+						if (typeof err.stack === "string") {
+							err.stack = redactUrl(err.stack);
+						}
+
 						const method = err.options?.method?.toUpperCase?.() ?? "UNKNOWN";
 						const endpoint = redactUrl(err.options?.url?.toString?.() ?? null);
 						const code = err.code ?? null;
@@ -42,7 +55,7 @@ const definition = {
 						app.Logger.debug("GotRequest", {
 							error: {
 								name: err.name,
-								message: redactUrl(err.message ?? ""),
+								message: err.message,
 								stack: err.stack
 							},
 							context: {

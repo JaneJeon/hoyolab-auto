@@ -2,7 +2,9 @@ const test = require("node:test");
 const assert = require("node:assert");
 const util = require("node:util");
 
-const { describeStartupFailure } = require("../object/startup-failure.js");
+const { EventEmitter } = require("node:events");
+
+const { describeFailure, describeStartupFailure, installFailureHandlers } = require("../object/startup-failure.js");
 const ProjectError = require("../object/error.js");
 
 // Every value here is made up.
@@ -51,4 +53,67 @@ test("a thrown non-Error value is described by its type alone", () => {
 	const line = describeStartupFailure({ headers: { Cookie: FAKE_COOKIE } });
 
 	assert.strictEqual(line, "Startup failed: a non-Error value of type object was thrown");
+});
+
+// The shape of a got ParseError after a 2xx reply that is not JSON: got puts the
+// full request URL in the message, so the stack carries the bot token.
+const FAKE_BOT_TOKEN = "123456:FIXTURE-BOT-TOKEN";
+const parseError = () => {
+	const e = new Error(`Unexpected token '<', "<html>" is not valid JSON in "https://api.telegram.org/bot${FAKE_BOT_TOKEN}/getUpdates"`);
+	e.name = "ParseError";
+	e.code = "ERR_BODY_PARSE_FAILURE";
+	return e;
+};
+
+const recordingLogger = () => {
+	const lines = [];
+	return { lines, error: (tag, message) => lines.push(`${tag} ${message}`) };
+};
+
+test("control: a got ParseError's stack carries the full URL, bot token included", () => {
+	assert.ok(parseError().stack.includes(FAKE_BOT_TOKEN));
+});
+
+test("an unhandled rejection is logged with its stack, without the bot token", () => {
+	const target = new EventEmitter();
+	const logger = recordingLogger();
+	installFailureHandlers(target, logger);
+
+	target.emit("unhandledRejection", parseError());
+
+	assert.strictEqual(logger.lines.length, 1);
+	assert.match(logger.lines[0], /^Client Unhandled promise rejection: ParseError: Unexpected token/);
+	assert.match(logger.lines[0], /api\.telegram\.org\/bot<redacted>\/getUpdates/);
+	assert.ok(!logger.lines[0].includes(FAKE_BOT_TOKEN));
+});
+
+test("an uncaught exception is logged with its stack, without the bot token or the cookie", () => {
+	const target = new EventEmitter();
+	const logger = recordingLogger();
+	installFailureHandlers(target, logger);
+
+	target.emit("uncaughtException", parseError());
+	target.emit("uncaughtException", requestError());
+
+	assert.strictEqual(logger.lines.length, 2);
+	assert.match(logger.lines[0], /^Client Uncaught exception: ParseError/);
+	assert.match(logger.lines[1], /^Client Uncaught exception: RequestError: getaddrinfo EAI_AGAIN/);
+	assert.ok(logger.lines.every(line => !line.includes(FAKE_BOT_TOKEN) && !line.includes("FIXTURE-LTOKEN")));
+});
+
+test("a native TypeError from a broken cron is still logged in full", () => {
+	const target = new EventEmitter();
+	const logger = recordingLogger();
+	installFailureHandlers(target, logger);
+
+	target.emit("unhandledRejection", new TypeError("Cannot read properties of undefined (reading 'uid')"));
+
+	assert.match(logger.lines[0], /TypeError: Cannot read properties of undefined \(reading 'uid'\)\n\s+at /);
+});
+
+test("a rejection with a value that is not an Error is described by its type alone", () => {
+	assert.strictEqual(
+		describeFailure("Unhandled promise rejection", { headers: { Cookie: FAKE_COOKIE } }),
+		"Unhandled promise rejection: a non-Error value of type object was thrown"
+	);
 });

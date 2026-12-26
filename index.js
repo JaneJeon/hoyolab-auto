@@ -13,7 +13,7 @@ const Platform = require("./platforms/template.js");
 const Date = require("./object/date.js");
 const Error = require("./object/error.js");
 const RegionalTaskManager = require("./object/regional-task-manager.js");
-const { describeStartupFailure } = require("./object/startup-failure.js");
+const { describeStartupFailure, installFailureHandlers } = require("./object/startup-failure.js");
 
 const config = require("./config.js");
 
@@ -122,21 +122,8 @@ const config = require("./config.js");
 	const end = process.hrtime.bigint();
 	app.Logger.info("Client", `Initialize completed (${Number(end - start) / 1e6}ms)`);
 
-	// `Error` in this scope is the project's custom class, so an `instanceof`
-	// gate here silently drops every native TypeError and SyntaxError - which is
-	// exactly what a broken cron throws. Log everything, at error level so it
-	// reaches logs/error.log.
-	process.on("unhandledRejection", (reason) => {
-		const detail = (reason instanceof globalThis.Error)
-			? (reason.stack ?? reason.message)
-			: require("node:util").inspect(reason);
-
-		app.Logger.error("Client", `Unhandled promise rejection: ${detail}`);
-	});
-
-	process.on("uncaughtException", (err) => {
-		app.Logger.error("Client", `Uncaught exception: ${err?.stack ?? String(err)}`);
-	});
+	// Every rejection and exception nothing else caught is logged, redacted.
+	installFailureHandlers(process, app.Logger);
 
 	// Scheduled work must not run while account login and platform setup are
 	// still in progress, or before rejected jobs have a process-level handler.

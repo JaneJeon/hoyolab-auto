@@ -34,7 +34,9 @@ A public code is retried until every account that can redeem is done with it. Do
 
 A pending code waits 15 minutes, doubling to a six-hour cap, and is retried at once, with the backoff restarted, when the redemption cookie fields change. Per-account state is in the cache on the volume under `<game>-code:<region>:<uid>`, holding only codes the source still lists. It stores a 16-character fingerprint of the cookie, never the value. A Receipt is sent when a code fails in a new way: its first failure, a retcode different from its last attempt, a new cookie, or a final refusal. A repeat of the last failure is logged at info as `still not redeemed (retcode N, attempt M)`. A run that starts while the previous one is still going is skipped.
 
-If one retcode keeps appearing in those log lines while the Kuma redemption monitor is green, that retcode is probably final and belongs in the set. Do not classify by the vendor's message text. The Mimo and Hilichurl redemption paths do not use this rule.
+After HoYoverse has refused a code 12 times (`MAX_REFUSALS`) with one cookie, about 44 hours, the code is given up for that cookie: one Receipt says so, and a warning `given up after 12 refusals with this cookie (last retcode N)` names the retcode. A failed request has no retcode and does not count, nor does the cooldown retcode `-2016`, so an outage of any length still keeps the code. A new cookie tries a given-up code again.
+
+If one retcode keeps appearing in those log lines, or in a give-up warning, while the Kuma redemption monitor is green, that retcode is probably final and belongs in the set. Do not classify by the vendor's message text. The Mimo and Hilichurl redemption paths do not use this rule.
 
 ## The health cron
 

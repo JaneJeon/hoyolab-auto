@@ -27,6 +27,19 @@ const RETRY_CAP_MS = 6 * 60 * 60 * 1000;
 const RETRY_GRACE_MS = 5 * 60 * 1000;
 const REQUEST_INTERVAL_MS = 6000;
 
+// HoYoverse refusing a code this many times with one cookie ends the retries for
+// that cookie: about 44 hours with the backoff above, then one Receipt and one
+// warning that names the retcode. Without a limit, a retcode that is really
+// final but missing from the set above was retried four times a day for as long
+// as the code source listed the code. Only answers count. A failed request has
+// no retcode and does not count, so an outage of any length still keeps the
+// code, which is what the retry exists for. A new cookie starts again.
+const MAX_REFUSALS = 12;
+
+// Answers that mean "not now" rather than "no", so they do not count as a
+// refusal. The meaning is the fork's own (hoyolab-modules/error-messages.js).
+const COOLDOWN_RETCODES = new Set([-2016]);
+
 const REDEMPTION_COOKIE_KEYS = ["cookie_token_v2", "account_mid_v2", "account_id_v2", "cookie_token", "account_id"];
 
 const retryDelay = (attempts) => Math.min(RETRY_BASE_MS * (2 ** Math.max(0, attempts - 1)), RETRY_CAP_MS);
@@ -197,13 +210,17 @@ const readPendingEntry = (entry, now) => {
 		return null;
 	}
 
-	const { attempts, lastAttemptAt, credential, retcode } = entry;
+	// Entries written before the refusal limit have no refusals or gaveUp, and
+	// count as no refusals yet.
+	const { attempts, lastAttemptAt, credential, retcode, refusals = 0, gaveUp = false } = entry;
 	const valid = Number.isInteger(attempts) && attempts > 0
 		&& Number.isFinite(lastAttemptAt) && lastAttemptAt <= now + RETRY_GRACE_MS
 		&& typeof credential === "string"
-		&& (retcode === null || Number.isInteger(retcode));
+		&& (retcode === null || Number.isInteger(retcode))
+		&& Number.isInteger(refusals) && refusals >= 0
+		&& typeof gaveUp === "boolean";
 
-	return valid ? { attempts, lastAttemptAt, credential, retcode } : null;
+	return valid ? { attempts, lastAttemptAt, credential, retcode, refusals, gaveUp } : null;
 };
 
 const saveAccountState = async (key, state) => {
@@ -361,6 +378,10 @@ const redeemListedCodes = async (codes, options) => {
 
 				const previous = readPendingEntry(state.pending[normalized], now);
 				const sameCredential = previous !== null && previous.credential === credential;
+				if (sameCredential && previous.gaveUp) {
+					continue;
+				}
+
 				const waiting = sameCredential
 					&& now < previous.lastAttemptAt + retryDelay(previous.attempts) - RETRY_GRACE_MS;
 				if (waiting) {
@@ -370,16 +391,25 @@ const redeemListedCodes = async (codes, options) => {
 				const result = await attemptRedemption(redeemCodes, account, code);
 				const retcode = result.retcode ?? null;
 				const final = isFinalOutcome(result);
+				let gaveUp = false;
 
 				if (final) {
 					state.done.add(normalized);
 					delete state.pending[normalized];
 				}
 				else {
-					// A new cookie starts the backoff again from 15 minutes.
+					// A new cookie starts the backoff and the refusal count again.
+					const refused = retcode !== null && !COOLDOWN_RETCODES.has(retcode);
+					const refusals = (sameCredential ? previous.refusals : 0) + (refused ? 1 : 0);
+					gaveUp = refusals >= MAX_REFUSALS;
+
+					// A code given up on stays here, not in done, so a new cookie can
+					// try it again. It is pruned like any other once it is delisted.
 					state.pending[normalized] = {
 						retcode,
 						attempts: (sameCredential ? previous.attempts : 0) + 1,
+						refusals,
+						...(gaveUp ? { gaveUp: true } : {}),
 						lastAttemptAt: now,
 						credential
 					};
@@ -397,8 +427,13 @@ const redeemListedCodes = async (codes, options) => {
 					// and nothing more, so a retry loop cannot flood the Telegram log
 					// the way routine messages buried the August failures.
 					const repeat = !final
+						&& !gaveUp
 						&& sameCredential
 						&& previous.retcode === retcode;
+
+					if (gaveUp) {
+						app.Logger.warn(`CodeRedeem:${game.key}:${account.uid}`, `${normalized} given up after ${MAX_REFUSALS} refusals with this cookie (last retcode ${retcode}). If retcode ${retcode} always means the code cannot work, add it to FINAL_REDEMPTION_RETCODES`);
+					}
 
 					if (repeat) {
 						app.Logger.info(`CodeRedeem:${game.key}:${account.uid}`, `${normalized} still not redeemed (retcode ${retcode}, attempt ${state.pending[normalized].attempts}), will retry`);
@@ -411,7 +446,8 @@ const redeemListedCodes = async (codes, options) => {
 							// deploy. reason is a localised vendor string, for humans only.
 							retcode: result.retcode,
 							reason: result.reason,
-							willRetry: !final
+							willRetry: !final && !gaveUp,
+							gaveUp
 						});
 					}
 				}
@@ -466,6 +502,9 @@ const buildMessage = (status, data) => {
 				: `Unexpected Code Redemption Failure (${data.reason})`;
 			if (data.willRetry) {
 				detailLines.push("The bot will retry this code on its own while the code is still listed.");
+			}
+			if (data.gaveUp) {
+				detailLines.push(`HoYoverse refused this code ${MAX_REFUSALS} times over about two days, so the bot has stopped trying it. A new cookie will try it again.`);
 			}
 			includeManualLink = Boolean(redeemLink);
 			break;
@@ -588,5 +627,7 @@ module.exports = {
 	buildMessage,
 	classifyRedeemFailure,
 	FINAL_REDEMPTION_RETCODES,
+	COOLDOWN_RETCODES,
+	MAX_REFUSALS,
 	retryDelay
 };
