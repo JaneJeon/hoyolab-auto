@@ -1,7 +1,12 @@
+const { redactUrl } = require("../object/redact.js");
+
 module.exports = class Telegram extends require("./template.js") {
 	lastUpdatedId = 0;
 	firstRun = true;
 	messageListeners = [];
+
+	polling = false;
+	pollFailures = 0;
 
 	handlingCallbackQuery = false;
 
@@ -28,8 +33,46 @@ module.exports = class Telegram extends require("./template.js") {
 			});
 		}
 
-		// If you received error message such as "409: Conflict", try to increase the interval
-		setInterval(() => this.connect(), 5000);
+		setInterval(() => this.poll(), 5000);
+	}
+
+	/**
+	 * One poll for commands, run every 5 seconds.
+	 *
+	 * connect() used to be called straight from the timer, so every failed poll
+	 * became an unhandled rejection: 10 to 35 error lines a day, burying real
+	 * errors. A poll still running when the timer fires again is skipped, because
+	 * two getUpdates requests at once is what Telegram answers with 409 Conflict.
+	 * The first failure in a row is logged as a warning, and recovery is logged
+	 * with how many polls failed, so an outage stays visible as two lines.
+	 * Sending notifications does not go through here and still throws to its
+	 * caller.
+	 */
+	async poll () {
+		if (this.polling) {
+			return;
+		}
+
+		this.polling = true;
+		try {
+			await this.connect();
+
+			if (this.pollFailures > 0) {
+				app.Logger.info("Telegram", `Polling for commands works again after ${this.pollFailures} failed polls`);
+				this.pollFailures = 0;
+			}
+		}
+		catch (e) {
+			this.pollFailures += 1;
+			if (this.pollFailures === 1) {
+				const detail = redactUrl(String(e?.message ?? e).split("\n")[0]);
+				const args = e?.args ? ` ${JSON.stringify(e.args)}` : "";
+				app.Logger.warn("Telegram", `Polling for commands failed (${e?.name ?? "Error"}: ${detail})${redactUrl(args)}. Further failures are counted until a poll works again.`);
+			}
+		}
+		finally {
+			this.polling = false;
+		}
 	}
 
 	async connect () {
