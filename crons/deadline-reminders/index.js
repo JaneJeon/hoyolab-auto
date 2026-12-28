@@ -103,16 +103,33 @@ const weeklyDetails = (type, weeklies) => {
 
 const weeklyCompletion = (type, weeklies) => weeklyDetails(type, weeklies).status;
 
-const sendAction = async (account, data, title, description, fields = []) => {
-	const region = app.HoyoLab.getRegion(account.region);
+// Builds the Telegram text of one Action notification.
+// Deadline reminders pass emoji: false; stamina alerts keep the original icons.
+const actionMessage = ({ title, game, uid, nickname, region, description, fields = [], emoji = true }) => {
+	const icon = symbol => (emoji ? `${symbol} ` : "");
 	const message = [
-		`📢 ${title}`,
-		`🎮 **Game**: ${data.assets.game}`,
-		`🆔 **UID**: ${account.uid} ${account.nickname}`,
-		`🌍 **Region**: ${region}`,
+		`${icon("📢")}${title}`,
+		`${icon("🎮")}**Game**: ${game}`,
+		`${icon("🆔")}**UID**: ${uid} ${nickname}`,
+		`${icon("🌍")}**Region**: ${region}`,
 		description,
 		...fields
 	].join("\n");
+	return message;
+};
+
+const sendAction = async (account, data, title, description, { fields = [], emoji = true } = {}) => {
+	const region = app.HoyoLab.getRegion(account.region);
+	const message = actionMessage({
+		title,
+		game: data.assets.game,
+		uid: account.uid,
+		nickname: account.nickname,
+		region,
+		description,
+		fields,
+		emoji
+	});
 	const embed = {
 		color: data.assets.color,
 		title,
@@ -137,6 +154,34 @@ const sendAction = async (account, data, title, description, fields = []) => {
 	}
 };
 
+const formatTimeLeft = (minutesRemaining) => {
+	if (minutesRemaining < 60) {
+		return `${minutesRemaining}m left`;
+	}
+	return `${Math.round(minutesRemaining / 60)}h left`;
+};
+
+// The wording of a deadline reminder's title, kept in one place so it is easy to change.
+// slot counts from 1 at the earliest reminder; the last slot is the final reminder.
+const REMINDER_TITLE = {
+	numbered: ({ slot, total, task, timeLeft }) => `Alert ${slot}/${total}: ${task}, ${timeLeft}`,
+	final: ({ task, timeLeft }) => `Final reminder: ${task}, ${timeLeft}`
+};
+
+// The number is the reminder's slot in the configured offsets, earliest first,
+// not a count of messages sent: a skipped or caught-up slot still shows its
+// true position. The time is the real time left, which can be less than the
+// slot's offset when a reminder fires late.
+const reminderTitle = ({ task, offsets, rung, minutesRemaining }) => {
+	const slots = [...new Set(offsets)].sort((a, b) => b - a);
+	const slot = slots.indexOf(rung) + 1;
+	if (slot === 0) {
+		throw new RangeError(`Reminder rung ${rung} is not one of the configured offsets`);
+	}
+	const parts = { slot, total: slots.length, task, timeLeft: formatTimeLeft(minutesRemaining) };
+	return slot === slots.length ? REMINDER_TITLE.final(parts) : REMINDER_TITLE.numbered(parts);
+};
+
 const evaluateTask = async ({ state, account, data, now, task, period, offsets, completion, description, fields, deliver = sendAction }) => {
 	const outcome = await state.evaluate({
 		scope: { game: account.platform, account: String(account.uid), task, serverPeriod: period.id },
@@ -150,7 +195,8 @@ const evaluateTask = async ({ state, account, data, now, task, period, offsets, 
 	}
 	const minutesRemaining = Math.max(0, Math.ceil((period.resetAt.getTime() - now) / 60_000));
 	const remaining = `${Math.floor(minutesRemaining / 60)}h ${minutesRemaining % 60}m`;
-	await deliver(account, data, `${task} Reminder`, `${description}\nReset in ${remaining} (${period.resetAt.toISOString().replace("T", " ").replace(".000Z", " UTC")}).`, fields);
+	const title = reminderTitle({ task, offsets, rung: outcome.rung, minutesRemaining });
+	await deliver(account, data, title, `${description}\nReset in ${remaining} (${period.resetAt.toISOString().replace("T", " ").replace(".000Z", " UTC")}).`, { fields, emoji: false });
 	await state.commitDelivery(outcome.delivery);
 };
 
@@ -182,13 +228,13 @@ const updateStamina = async ({ account, data, observedAt, now, store = cacheAdap
 		return;
 	}
 	if (current === maximum && state.fullArmed) {
-		await deliver(account, data, "Stamina Full", "Your stamina is full.", [`🔋 ${Math.floor(current)}/${maximum}`]);
+		await deliver(account, data, "Stamina Full", "Your stamina is full.", { fields: [`🔋 ${Math.floor(current)}/${maximum}`]});
 		state.fullArmed = false;
 		state.thresholdArmed = false;
 		await store.set(key, state);
 	}
 	else if (current >= threshold && state.thresholdArmed) {
-		await deliver(account, data, "Stamina Reminder", "Your stamina reached its threshold.", [`🔋 ${Math.floor(current)}/${maximum}`]);
+		await deliver(account, data, "Stamina Reminder", "Your stamina reached its threshold.", { fields: [`🔋 ${Math.floor(current)}/${maximum}`]});
 		state.thresholdArmed = false;
 		await store.set(key, state);
 	}
@@ -287,7 +333,7 @@ const runAccount = async (account, reminders, state, { store = cacheAdapter, del
 			offsets: reminders.dailyOffsets,
 			completion: dailyCompletion,
 			description: "Complete your dailies before reset.",
-			fields: [`📅 ${data.dailies?.task}/${data.dailies?.maxTask}`],
+			fields: [`**Progress**: ${data.dailies?.task}/${data.dailies?.maxTask}`],
 			deliver
 		}));
 	}
@@ -363,6 +409,8 @@ module.exports = {
 	expression: "*/2 * * * *",
 	description: "Checks fresh game state and sends deadline-relative reminders.",
 	code: run,
+	actionMessage,
+	reminderTitle,
 	runAccount,
 	reminderStore,
 	serverOffset,
