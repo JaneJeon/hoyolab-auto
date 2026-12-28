@@ -406,6 +406,11 @@ test("message wording: already-used reads as a refused code, and a pending code 
 	const pending = buildMessage("failed", { account, code: code("FIXTURECODE12"), retcode: -1071, reason: "Please log in", willRetry: true }).telegram;
 	assert.match(pending, /Unexpected Code Redemption Failure/);
 	assert.match(pending, /will retry this code on its own/);
+
+	const gaveUp = buildMessage("failed", { account, code: code("FIXTURECODE12"), retcode: -2011, reason: "Level too low", willRetry: false, gaveUp: true }).telegram;
+	assert.match(gaveUp, /refused this code 12 times over about two days/);
+	assert.match(gaveUp, /A new cookie will try it again/);
+	assert.doesNotMatch(gaveUp, /will retry this code on its own/);
 });
 
 test("a retry is made up to five minutes early, so cron jitter and a slow code fetch do not skip a run", async () => {
@@ -482,7 +487,9 @@ test("a final outcome after a temporary one is reported, never logged as a retry
 for (const [label, entry] of [
 	["string timestamp and count", { retcode: -1071, attempts: "2", lastAttemptAt: "1766620800000" }],
 	["non-numeric count", { retcode: -1071, attempts: "x", lastAttemptAt: 0 }],
-	["timestamp in the future", { retcode: -1071, attempts: 1, lastAttemptAt: 8.64e15 }]
+	["timestamp in the future", { retcode: -1071, attempts: 1, lastAttemptAt: 8.64e15 }],
+	["string refusal count", { retcode: -1071, attempts: 1, lastAttemptAt: 0, refusals: "3" }],
+	["gaveUp that is not true or false", { retcode: -1071, attempts: 12, lastAttemptAt: 0, refusals: 12, gaveUp: "yes" }]
 ]) {
 	test(`damaged state (${label}) means one attempt now, never a code stuck forever`, async () => {
 		const account = starrailAccount("800000001");
@@ -572,10 +579,10 @@ test("a run that starts while the last one is still going is skipped", async () 
  * were losing.
  */
 
-test("wrong-choice evidence: a retcode treated as temporary that is really final costs 8 requests on day one, then 4 a day, and leaves a trail", async () => {
+test("wrong-choice evidence: a retcode treated as temporary that is really final costs 12 requests over about two days, then one warning that names it", async () => {
 	// -2011 ("level too low" in upstream's tests) is not in the final set, so it
 	// is retried. If it is really final, this is the whole cost, per code and
-	// account, until the code source stops listing the code.
+	// account and cookie: 8 requests on day one, 4 on day two, then nothing.
 	const h = harness({
 		accounts: [starrailAccount("800000001")],
 		respond: () => retcode(-2011, "Fixture level too low")
@@ -584,21 +591,115 @@ test("wrong-choice evidence: a retcode treated as temporary that is really final
 	const t0 = h.clock;
 
 	let receipts = 0;
-	for (let t = 0; t < 48 * HOUR; t += 15 * MINUTE) {
+	for (let t = 0; t < 96 * HOUR; t += 15 * MINUTE) {
 		receipts += (await h.run(codes, t0 + t)).failed.length;
 	}
 
 	const day = n => h.callsFor("FIXTURECODE13").filter(c => c.at >= t0 + n * 24 * HOUR && c.at < t0 + (n + 1) * 24 * HOUR).length;
-	assert.strictEqual(day(0), 8);
-	assert.strictEqual(day(1), 4);
-	assert.strictEqual(receipts, 1);
+	assert.deepStrictEqual([day(0), day(1), day(2), day(3)], [8, 4, 0, 0]);
+	assert.strictEqual(receipts, 2, "one when it first fails, one when the bot gives up");
 
 	// The trail to look for in Railway logs. Several attempts with one
 	// unchanging retcode, on a cookie the Kuma probe calls healthy, means that
-	// retcode belongs in FINAL_REDEMPTION_RETCODES.
+	// retcode belongs in FINAL_REDEMPTION_RETCODES. The give-up warning says so.
 	const trail = h.logs.filter(line => /FIXTURECODE13 still not redeemed \(retcode -2011, attempt \d+\)/.test(line));
-	assert.strictEqual(trail.length, 11);
-	assert.ok(trail.at(-1).includes("attempt 12"));
+	assert.strictEqual(trail.length, 10);
+	const warnings = h.logs.filter(line => line.startsWith("warn ") && line.includes("FIXTURECODE13 given up after 12 refusals"));
+	assert.strictEqual(warnings.length, 1);
+	assert.match(warnings[0], /last retcode -2011/);
+	assert.strictEqual(h.state(h.accounts[0]).pending.FIXTURECODE13.gaveUp, true);
+	assert.ok(!h.seen("starrail").includes("FIXTURECODE13"), "kept out of the seen list, so a new cookie can still try it");
+});
+
+test("the refusal limit: a given-up code is tried again at once with a new cookie, and the count starts over", async () => {
+	const h = harness({
+		accounts: [starrailAccount("800000001")],
+		respond: ({ calls }) => (calls.length <= 13 ? retcode(-2011, "Fixture level too low") : ok())
+	});
+	const codes = codeList({ starrail: [code("FIXTURECODE21")]});
+	const t0 = h.clock;
+
+	for (let t = 0; t < 72 * HOUR; t += 15 * MINUTE) {
+		await h.run(codes, t0 + t);
+	}
+	assert.strictEqual(h.callsFor("FIXTURECODE21").length, 12);
+
+	h.accounts = [starrailAccount("800000001", "FIXTURE-REDEEM-TOKEN-B")];
+	const rotated = await h.run(codes, t0 + 72 * HOUR);
+	assert.strictEqual(h.callsFor("FIXTURECODE21").length, 13, "tried at once with the new cookie");
+	assert.strictEqual(rotated.failed.length, 1, "a fresh Receipt for the new cookie");
+	const stored = h.state(h.accounts[0]).pending.FIXTURECODE21;
+	assert.deepStrictEqual([stored.attempts, stored.refusals, stored.gaveUp], [1, 1, undefined]);
+
+	const redeemed = await h.run(codes, t0 + 72 * HOUR + 15 * MINUTE);
+	assert.strictEqual(redeemed.success.length, 1);
+	assert.ok(h.seen("starrail").includes("FIXTURECODE21"));
+});
+
+test("the refusal limit: failed requests never count, so a code survives an outage of any length", async () => {
+	// Four days of failed requests, then two refusals, then success. Under a
+	// limit that counted attempts, the code would have been dropped on day two,
+	// which is the August loss again.
+	const outageEnds = Date.UTC(2026, 11, 29);
+	let answered = 0;
+	const h = harness({
+		accounts: [starrailAccount("800000001")],
+		respond: () => {
+			if (h.clock < outageEnds) {
+				return httpFailure();
+			}
+			answered += 1;
+			return answered <= 2 ? retcode(-2011) : ok();
+		}
+	});
+	const codes = codeList({ starrail: [code("FIXTURECODE22")]});
+	const t0 = h.clock;
+
+	let redeemed = 0;
+	for (let t = 0; t < 5 * 24 * HOUR; t += 15 * MINUTE) {
+		redeemed += (await h.run(codes, t0 + t)).success.length;
+	}
+
+	const outageCalls = h.calls.filter(c => c.at < outageEnds).length;
+	assert.ok(outageCalls > 12, `retried through the outage (${outageCalls} attempts)`);
+	assert.strictEqual(redeemed, 1, "redeemed once the endpoint answered yes");
+	assert.ok(!h.logs.some(line => line.includes("given up")));
+});
+
+test("the refusal limit: cooldown answers (-2016) do not count", async () => {
+	const h = harness({
+		accounts: [starrailAccount("800000001")],
+		respond: () => retcode(-2016, "Fixture cooldown")
+	});
+	const codes = codeList({ starrail: [code("FIXTURECODE23")]});
+	const t0 = h.clock;
+
+	for (let t = 0; t < 4 * 24 * HOUR; t += 15 * MINUTE) {
+		await h.run(codes, t0 + t);
+	}
+
+	const stored = h.state(h.accounts[0]).pending.FIXTURECODE23;
+	assert.ok(stored.attempts > 12, `still being retried after ${stored.attempts} attempts`);
+	assert.strictEqual(stored.refusals, 0);
+	assert.strictEqual(stored.gaveUp, undefined);
+});
+
+test("the refusal limit: a pending entry written before it existed carries on, counting from zero", async () => {
+	// The shape sha-a868007 writes in production: no refusals, no gaveUp.
+	const account = starrailAccount("800000001");
+	const h = harness({ accounts: [account], respond: () => retcode(-2011) });
+	const t0 = h.clock;
+	h.setState(account, {
+		done: [],
+		pending: { FIXTURECODE24: { retcode: -2011, attempts: 20, lastAttemptAt: t0 - 7 * HOUR, credential: fingerprint(account) } }
+	});
+
+	const result = await h.run(codeList({ starrail: [code("FIXTURECODE24")]}), t0);
+
+	assert.strictEqual(h.callsFor("FIXTURECODE24").length, 1);
+	assert.strictEqual(result.failed.length, 0, "a repeat of the stored retcode, so logged, not a Receipt");
+	const stored = h.state(account).pending.FIXTURECODE24;
+	assert.deepStrictEqual([stored.attempts, stored.refusals], [21, 1]);
 });
 
 test("wrong-choice evidence: a retcode treated as final that was really temporary loses the code, as before", async () => {
