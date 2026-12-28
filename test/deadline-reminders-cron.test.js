@@ -4,7 +4,18 @@ const test = require("node:test");
 const { COMPLETION } = require("../object/deadline-reminder.js");
 const ReminderState = require("../object/reminder-state.js");
 const HoyoDate = require("../object/date.js");
-const { actionMessage, reminderTitle, runAccount, weeklyCompletion, weeklyDetails } = require("../crons/deadline-reminders/index.js");
+const {
+	actionMessage,
+	actionPayload,
+	reminderDelivery,
+	reminderTitle,
+	runAccount,
+	weeklyCompletion,
+	weeklyDetails
+} = require("../crons/deadline-reminders/index.js");
+const { sendPayload } = require("../singleton/notification-dispatch.js");
+const Telegram = require("../platforms/telegram.js");
+const Utils = require("../singleton/utils.js");
 
 test("weekly completion only resolves supported valid counters", () => {
 	assert.equal(weeklyCompletion("starrail", {
@@ -351,6 +362,113 @@ test("a caught-up reminder is numbered by its own slot and sent without icons", 
 	});
 	assert.deepEqual(deliveries, [{
 		title: "Alert 3/5: Dailies, 7h left",
-		options: { fields: ["**Progress**: 1/4"], emoji: false }
+		options: { fields: ["**Progress**: 1/4"], emoji: false, quiet: false, titleOnly: false }
 	}]);
+});
+
+test("the first two reminders are quiet and the final one is its title alone", () => {
+	const offsets = [20, 12, 7, 4, 2];
+	const fields = ["**Progress**: 300/500"];
+	assert.deepEqual(offsets.map(rung => reminderDelivery({ offsets, rung, fields })), [
+		{ fields, emoji: false, quiet: true, titleOnly: false },
+		{ fields, emoji: false, quiet: true, titleOnly: false },
+		{ fields, emoji: false, quiet: false, titleOnly: false },
+		{ fields, emoji: false, quiet: false, titleOnly: false },
+		{ fields, emoji: false, quiet: false, titleOnly: true }
+	]);
+	// A single reminder is the final one, so it is never quiet.
+	assert.deepEqual(reminderDelivery({ offsets: [3], rung: 3 }), { fields: undefined, emoji: false, quiet: false, titleOnly: true });
+});
+
+test("quiet reminders reach Telegram without sound and never make a silent chat loud", async (t) => {
+	t.mock.method(global, "setInterval", () => 0);
+	const requests = [];
+	const originalApp = global.app;
+	global.app = {
+		Utils: new Utils(),
+		Got: async (_name, request) => {
+			requests.push(request.json);
+			return { body: { ok: true } };
+		}
+	};
+	t.after(() => {
+		global.app = originalApp;
+	});
+	const loudChat = new Telegram({ id: 4, chatId: 1, token: "a", disableNotification: false });
+	const silentChat = new Telegram({ id: 2, chatId: 2, token: "b", disableNotification: true });
+	const account = { uid: "800", nickname: "Trailblazer" };
+	const data = { assets: { game: "Honkai: Star Rail" } };
+	const base = { account, data, region: "America", description: "Complete your dailies before reset.", emoji: false };
+
+	const quiet = actionPayload({ ...base, title: "Alert 1/5: Dailies, 20h left", fields: ["**Progress**: 0/500"], quiet: true });
+	const loud = actionPayload({ ...base, title: "Alert 3/5: Dailies, 7h left", fields: ["**Progress**: 0/500"]});
+	const final = actionPayload({ ...base, title: "Final reminder: Dailies, 2h left", fields: ["**Progress**: 0/500"], titleOnly: true });
+
+	await sendPayload(loudChat, quiet);
+	await sendPayload(loudChat, loud);
+	await sendPayload(loudChat, final);
+	await sendPayload(silentChat, loud);
+
+	assert.deepEqual(requests.map(json => json.disable_notification), [true, false, false, true]);
+	assert.match(requests[0].text, /^Alert 1\/5: Dailies, 20h left\n\*\*Game\*\*/);
+	assert.equal(requests[2].text, "Final reminder: Dailies, 2h left");
+	assert.equal(final.webhook.message.title, "Final reminder: Dailies, 2h left");
+	assert.equal(final.webhook.message.description, undefined);
+	assert.equal(final.webhook.message.fields, undefined);
+});
+
+test("reminders stop once the dailies are done", async (t) => {
+	let now;
+	let score = 100;
+	const values = new Map();
+	const store = {
+		get: async key => values.get(key),
+		set: async (key, value) => values.set(key, structuredClone(value))
+	};
+	const deliveries = [];
+	const originalApp = global.app;
+	global.app = {
+		Date: class extends HoyoDate { static now () { return now; } },
+		HoyoLab: {
+			get: () => ({
+				type: "starrail",
+				notes: async () => ({
+					success: true,
+					observedAt: now,
+					data: {
+						stamina: { currentStamina: 10, maxStamina: 240 },
+						dailies: { task: score, maxTask: 500 },
+						weeklies: {},
+						assets: { game: "Honkai: Star Rail" }
+					}
+				})
+			})
+		},
+		Logger: { error: () => {} }
+	};
+	t.after(() => {
+		global.app = originalApp;
+	});
+	const account = {
+		platform: "starrail",
+		uid: "800",
+		timezone: "NA",
+		nickname: "Trailblazer",
+		weekliesCheck: false,
+		stamina: { threshold: 200, check: false }
+	};
+	const state = new ReminderState(store);
+	// NA resets at 09:00 UTC. Run the cron every two minutes for a whole day.
+	const start = Date.parse("2026-01-01T09:00:00Z");
+	for (now = start; now < start + 24 * 3_600_000; now += 120_000) {
+		// Finish the dailies between the 12h and 7h reminders.
+		if (now >= Date.parse("2026-01-01T23:00:00Z")) {
+			score = 500;
+		}
+		await runAccount(account, { dailyOffsets: [20, 12, 7, 4, 2]}, state, {
+			store,
+			deliver: async (_account, _data, title) => deliveries.push(title)
+		});
+	}
+	assert.deepEqual(deliveries, ["Alert 1/5: Dailies, 20h left", "Alert 2/5: Dailies, 12h left"]);
 });
