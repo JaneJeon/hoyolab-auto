@@ -103,26 +103,56 @@ const weeklyDetails = (type, weeklies) => {
 
 const weeklyCompletion = (type, weeklies) => weeklyDetails(type, weeklies).status;
 
-const sendAction = async (account, data, title, description, fields = []) => {
-	const region = app.HoyoLab.getRegion(account.region);
+// Builds the Telegram text of one Action notification.
+// Deadline reminders pass emoji: false; stamina alerts keep the original icons.
+const actionMessage = ({ title, game, uid, nickname, region, description, fields = [], emoji = true }) => {
+	const icon = symbol => (emoji ? `${symbol} ` : "");
 	const message = [
-		`📢 ${title}`,
-		`🎮 **Game**: ${data.assets.game}`,
-		`🆔 **UID**: ${account.uid} ${account.nickname}`,
-		`🌍 **Region**: ${region}`,
+		`${icon("📢")}${title}`,
+		`${icon("🎮")}**Game**: ${game}`,
+		`${icon("🆔")}**UID**: ${uid} ${nickname}`,
+		`${icon("🌍")}**Region**: ${region}`,
 		description,
 		...fields
 	].join("\n");
-	const embed = {
-		color: data.assets.color,
-		title,
-		description,
-		fields: fields.map((value, index) => ({ name: `Status ${index + 1}`, value, inline: true })),
-		timestamp: new Date(),
-		footer: { text: title, icon_url: data.assets.logo }
-	};
-	const results = await dispatchNotification(NotificationClass.Action, {
-		telegram: app.Utils.escapeCharacters(message),
+	return message;
+};
+
+// Builds what each platform is sent for one Action notification.
+// quiet asks Telegram to deliver without sound. It can only make a message
+// quieter: a chat configured with disableNotification stays silent either way.
+// titleOnly sends the title line alone, with no game, account or progress lines.
+const actionPayload = ({ account, data, region, title, description, fields = [], emoji = true, quiet = false, titleOnly = false }) => {
+	const text = titleOnly
+		? title
+		: actionMessage({
+			title,
+			game: data.assets.game,
+			uid: account.uid,
+			nickname: account.nickname,
+			region,
+			description,
+			fields,
+			emoji
+		});
+	const telegram = app.Utils.escapeCharacters(text);
+	const embed = titleOnly
+		? {
+			color: data.assets.color,
+			title,
+			timestamp: new Date(),
+			footer: { text: title, icon_url: data.assets.logo }
+		}
+		: {
+			color: data.assets.color,
+			title,
+			description,
+			fields: fields.map((value, index) => ({ name: `Status ${index + 1}`, value, inline: true })),
+			timestamp: new Date(),
+			footer: { text: title, icon_url: data.assets.logo }
+		};
+	return {
+		telegram: quiet ? { message: telegram, options: { disable_notification: true } } : telegram,
 		webhook: {
 			message: embed,
 			options: webhook => ({
@@ -131,10 +161,70 @@ const sendAction = async (account, data, title, description, fields = []) => {
 				icon: data.assets.logo
 			})
 		}
-	}, account);
+	};
+};
+
+const sendAction = async (account, data, title, description, options = {}) => {
+	const region = app.HoyoLab.getRegion(account.region);
+	const payload = actionPayload({ ...options, account, data, region, title, description });
+	const results = await dispatchNotification(NotificationClass.Action, payload, account);
 	if (!Array.isArray(results) || results.length === 0 || results.some(result => result !== true)) {
 		throw new Error("No Action platform confirmed notification delivery");
 	}
+};
+
+const formatTimeLeft = (minutesRemaining) => {
+	if (minutesRemaining < 60) {
+		return `${minutesRemaining}m left`;
+	}
+	return `${Math.round(minutesRemaining / 60)}h left`;
+};
+
+// How deadline reminders look and sound. These are design choices, kept in one
+// place so they are easy to change. slot counts from 1 at the earliest reminder;
+// the last slot is the final reminder.
+// - title: the wording of each reminder's title.
+// - quietSlots: this many early reminders arrive without sound. The final
+//   reminder always uses the chat's normal sound setting.
+// - finalTitleOnly: the final reminder is its title line alone, so it looks
+//   different from the others at a glance.
+const REMINDER_STYLE = {
+	title: {
+		numbered: ({ slot, total, task, timeLeft }) => `Alert ${slot}/${total}: ${task}, ${timeLeft}`,
+		final: ({ task, timeLeft }) => `Final reminder: ${task}, ${timeLeft}`
+	},
+	quietSlots: 2,
+	finalTitleOnly: true
+};
+
+// The slot is the reminder's position in the configured offsets, earliest
+// first, not a count of messages sent: a skipped or caught-up slot still shows
+// its true position.
+const reminderSlot = ({ offsets, rung }) => {
+	const slots = [...new Set(offsets)].sort((a, b) => b - a);
+	const slot = slots.indexOf(rung) + 1;
+	if (slot === 0) {
+		throw new RangeError(`Reminder rung ${rung} is not one of the configured offsets`);
+	}
+	return { slot, total: slots.length, final: slot === slots.length };
+};
+
+// The time is the real time left, which can be less than the slot's offset
+// when a reminder fires late.
+const reminderTitle = ({ task, offsets, rung, minutesRemaining }) => {
+	const { slot, total, final } = reminderSlot({ offsets, rung });
+	const parts = { slot, total, task, timeLeft: formatTimeLeft(minutesRemaining) };
+	return final ? REMINDER_STYLE.title.final(parts) : REMINDER_STYLE.title.numbered(parts);
+};
+
+const reminderDelivery = ({ offsets, rung, fields }) => {
+	const { slot, final } = reminderSlot({ offsets, rung });
+	return {
+		fields,
+		emoji: false,
+		quiet: !final && slot <= REMINDER_STYLE.quietSlots,
+		titleOnly: final && REMINDER_STYLE.finalTitleOnly
+	};
 };
 
 const evaluateTask = async ({ state, account, data, now, task, period, offsets, completion, description, fields, deliver = sendAction }) => {
@@ -150,7 +240,9 @@ const evaluateTask = async ({ state, account, data, now, task, period, offsets, 
 	}
 	const minutesRemaining = Math.max(0, Math.ceil((period.resetAt.getTime() - now) / 60_000));
 	const remaining = `${Math.floor(minutesRemaining / 60)}h ${minutesRemaining % 60}m`;
-	await deliver(account, data, `${task} Reminder`, `${description}\nReset in ${remaining} (${period.resetAt.toISOString().replace("T", " ").replace(".000Z", " UTC")}).`, fields);
+	const title = reminderTitle({ task, offsets, rung: outcome.rung, minutesRemaining });
+	const options = reminderDelivery({ offsets, rung: outcome.rung, fields });
+	await deliver(account, data, title, `${description}\nReset in ${remaining} (${period.resetAt.toISOString().replace("T", " ").replace(".000Z", " UTC")}).`, options);
 	await state.commitDelivery(outcome.delivery);
 };
 
@@ -182,13 +274,13 @@ const updateStamina = async ({ account, data, observedAt, now, store = cacheAdap
 		return;
 	}
 	if (current === maximum && state.fullArmed) {
-		await deliver(account, data, "Stamina Full", "Your stamina is full.", [`🔋 ${Math.floor(current)}/${maximum}`]);
+		await deliver(account, data, "Stamina Full", "Your stamina is full.", { fields: [`🔋 ${Math.floor(current)}/${maximum}`]});
 		state.fullArmed = false;
 		state.thresholdArmed = false;
 		await store.set(key, state);
 	}
 	else if (current >= threshold && state.thresholdArmed) {
-		await deliver(account, data, "Stamina Reminder", "Your stamina reached its threshold.", [`🔋 ${Math.floor(current)}/${maximum}`]);
+		await deliver(account, data, "Stamina Reminder", "Your stamina reached its threshold.", { fields: [`🔋 ${Math.floor(current)}/${maximum}`]});
 		state.thresholdArmed = false;
 		await store.set(key, state);
 	}
@@ -287,7 +379,7 @@ const runAccount = async (account, reminders, state, { store = cacheAdapter, del
 			offsets: reminders.dailyOffsets,
 			completion: dailyCompletion,
 			description: "Complete your dailies before reset.",
-			fields: [`📅 ${data.dailies?.task}/${data.dailies?.maxTask}`],
+			fields: [`**Progress**: ${data.dailies?.task}/${data.dailies?.maxTask}`],
 			deliver
 		}));
 	}
@@ -363,6 +455,10 @@ module.exports = {
 	expression: "*/2 * * * *",
 	description: "Checks fresh game state and sends deadline-relative reminders.",
 	code: run,
+	actionMessage,
+	actionPayload,
+	reminderDelivery,
+	reminderTitle,
 	runAccount,
 	reminderStore,
 	serverOffset,
